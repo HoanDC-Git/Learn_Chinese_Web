@@ -1,10 +1,12 @@
 // Lưu local trên điện thoại: cấu hình + snapshot để học offline.
 import type { GhConfig } from './github';
-import type { SessionResult, SyncFile } from './sync';
+import { mergeCompletedDays, type SessionResult, type SyncFile } from './sync';
 
 const K_CONFIG = 'lcw:config';
 const K_SNAPSHOT = 'lcw:snapshot';
 const K_PENDING = 'lcw:pending';
+const K_CLIENT_ID = 'lcw:client_id';
+const K_COMPLETED_DAYS = 'lcw:completed_days';
 
 export interface SnapshotCache {
   file: SyncFile;
@@ -68,4 +70,51 @@ export function loadPending(): PendingCache | null {
 
 export function clearPending(): void {
   localStorage.removeItem(K_PENDING);
+}
+
+/** ID cố định của trình duyệt này để phân biệt khóa phiên với laptop. */
+export function getClientId(): string {
+  try {
+    const saved = localStorage.getItem(K_CLIENT_ID);
+    if (saved && saved.trim()) return saved;
+  } catch {
+    /* localStorage bị chặn — vẫn tạo ID tạm cho phiên này */
+  }
+
+  const id =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? `phone-${crypto.randomUUID()}`
+      : `phone-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    localStorage.setItem(K_CLIENT_ID, id);
+  } catch {
+    /* bỏ qua */
+  }
+  return id;
+}
+
+export function loadCompletedDays(): string[] {
+  try {
+    const raw = localStorage.getItem(K_COMPLETED_DAYS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? mergeCompletedDays(parsed as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCompletedDays(days: string[]): string[] {
+  const merged = mergeCompletedDays(days);
+  try {
+    localStorage.setItem(K_COMPLETED_DAYS, JSON.stringify(merged));
+  } catch {
+    /* bỏ qua */
+  }
+  return merged;
+}
+
+/** Ghi thêm ngày hoàn thành vào cache local, trả danh sách đã hợp. */
+export function rememberCompletedDays(days: string[] | undefined | null): string[] {
+  return saveCompletedDays(mergeCompletedDays(loadCompletedDays(), days));
 }

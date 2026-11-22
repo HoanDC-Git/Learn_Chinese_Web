@@ -9,6 +9,7 @@ import syncSvg from '../assets/icons/sync.svg?raw';
 import menuBookSvg from '../assets/icons/menu_book.svg?raw';
 import checkSvg from '../assets/icons/check.svg?raw';
 import volumeUpSvg from '../assets/icons/volume_up.svg?raw';
+import lockSvg from '../assets/icons/lock.svg?raw';
 
 export type IconName =
   | 'close'
@@ -19,7 +20,8 @@ export type IconName =
   | 'sync'
   | 'menuBook'
   | 'check'
-  | 'volumeUp';
+  | 'volumeUp'
+  | 'lock';
 
 const MAP: Record<IconName, string> = {
   close: closeSvg,
@@ -31,6 +33,7 @@ const MAP: Record<IconName, string> = {
   menuBook: menuBookSvg,
   check: checkSvg,
   volumeUp: volumeUpSvg,
+  lock: lockSvg,
 };
 
 export function Icon({

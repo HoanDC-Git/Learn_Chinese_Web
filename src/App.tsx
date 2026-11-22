@@ -6,8 +6,14 @@ import {
   parseSyncFile,
   nextVersion,
   shuffled,
-  isDueToday,
+  buildDayPlans,
+  cardsForDay,
+  isLockActive,
+  mergeCompletedDays,
+  newSessionLock,
+  localDayKey,
   UPDATED_BY_PHONE,
+  type SessionLock,
   type SessionResult,
   type SyncCard,
   type SyncFile,
@@ -21,14 +27,21 @@ import {
   savePending,
   loadPending,
   clearPending,
+  getClientId,
+  loadCompletedDays,
+  saveCompletedDays,
+  rememberCompletedDays,
 } from './lib/storage';
 
 type Screen = 'home' | 'session' | 'done';
-type Scope = 'today' | 'all';
 
 const DEFAULT_OWNER = 'HoanDC-Git';
 const DEFAULT_REPO = 'LearnChineseSync';
 const DEFAULT_PATH = 'sync.json';
+
+function deviceLabel(device: string | null | undefined): string {
+  return device === 'laptop' ? 'Laptop' : 'Điện thoại';
+}
 
 function fmtVersion(v: number): string {
   if (!v) return '—';
@@ -65,7 +78,9 @@ export function App() {
   const [order, setOrder] = useState<number[]>([]);
   const [results, setResults] = useState<SessionResult[]>([]);
   const [pending, setPending] = useState<SessionResult[] | null>(() => loadPending()?.results ?? null);
-  const [scope, setScope] = useState<Scope>('today');
+  const [dayIndex, setDayIndex] = useState(0);
+  const [completedDays, setCompletedDays] = useState<string[]>(() => loadCompletedDays());
+  const [activeDayKey, setActiveDayKey] = useState<string>(() => localDayKey());
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [offlineReady, setOfflineReady] = useState(false);
@@ -74,7 +89,11 @@ export function App() {
   const [exitPrompt, setExitPrompt] = useState<SessionResult[] | null>(null);
   const [exitSaving, setExitSaving] = useState(false);
   const [exitError, setExitError] = useState<string | null>(null);
-  const [cloudInfo, setCloudInfo] = useState<{ version: number; count: number } | null>(null);
+  const [cloudInfo, setCloudInfo] = useState<{
+    version: number;
+    count: number;
+    lock: SessionLock | null;
+  } | null>(null);
   const [checking, setChecking] = useState(false);
 
   // Form cấu hình — owner/repo để sẵn, bấm vào sửa khi cần.
@@ -83,7 +102,11 @@ export function App() {
   const [fPath, setFPath] = useState(cfg?.path ?? DEFAULT_PATH);
   const [fToken, setFToken] = useState('');
 
-  const todayCount = snapshot ? snapshot.cards.filter(isDueToday).length : 0;
+  const dayPlans = snapshot ? buildDayPlans(snapshot.cards, completedDays) : [];
+  // Ngày đang chọn có thể bị khóa lại sau khi cập nhật cloud — rơi về hôm nay.
+  const selectedLocked = Boolean(dayPlans[dayIndex] && !dayPlans[dayIndex].unlocked);
+  const activeDayIndex = dayPlans[dayIndex]?.unlocked ? dayIndex : 0;
+  const selectedPlan = dayPlans[activeDayIndex];
 
   const goHome = () => {
     unlockOrientation();
@@ -91,15 +114,12 @@ export function App() {
     setMsg(null);
   };
 
-  const startSession = (file: SyncFile) => {
-    const list = scope === 'today' ? file.cards.filter(isDueToday) : file.cards;
+  const startSession = (file: SyncFile, dayKey: string) => {
+    const list = cardsForDay(file.cards, dayKey);
     if (list.length === 0) {
       setMsg({
         kind: 'err',
-        text:
-          scope === 'today'
-            ? 'Hôm nay không còn từ nào đến hạn. Chuyển sang “3 ngày” để ôn trước.'
-            : 'Bản này không còn thẻ nào.',
+        text: 'Ngày này không còn từ nào đến hạn. Chọn ngày khác hoặc cập nhật từ cloud.',
       });
       return;
     }
@@ -109,7 +129,74 @@ export function App() {
     setResults([]);
     setPushed(false);
     setMsg(null);
+    setActiveDayKey(dayKey);
     setScreen('session');
+  };
+
+  /**
+   * Xin khóa phiên trên cloud bằng CAS rồi trả bản sync mới nhất để học.
+   * Trả null (kèm thông báo lỗi) nếu thiết bị kia đang giữ khóa.
+   */
+  const acquireSession = async (): Promise<SyncFile | null> => {
+    if (!cfg) return null;
+    setBusy(true);
+    setMsg(null);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const remote = await getFile(cfg);
+        if (!remote) {
+          throw new Error('Cloud chưa có file sync. Mở app laptop và đồng bộ trước.');
+        }
+        const file = parseSyncFile(remote.text);
+        const lock = file.session_lock;
+        if (lock && isLockActive(lock) && lock.client_id !== getClientId()) {
+          throw new Error(
+            `${deviceLabel(lock.device)} đang trong phiên ôn tập. Hãy kết thúc phiên đó trước khi bắt đầu.`,
+          );
+        }
+
+        const locked: SyncFile = { ...file, session_lock: newSessionLock(getClientId()) };
+        try {
+          await putFile(cfg, JSON.stringify(locked), remote.sha, 'sync: phone session lock');
+          saveSnapshot(locked);
+          setSnapshot(locked);
+          setCloudInfo({
+            version: locked.version,
+            count: locked.cards.length,
+            lock: locked.session_lock ?? null,
+          });
+          setCompletedDays(rememberCompletedDays(locked.completed_days));
+          return locked;
+        } catch (e) {
+          if (!(e instanceof ConflictError)) throw e;
+          // Thiết bị khác vừa ghi — đọc lại và kiểm tra khóa của họ.
+        }
+      }
+      throw new Error('File sync vừa đổi, chưa lấy được khóa phiên. Hãy thử lại.');
+    } catch (e) {
+      setMsg({ kind: 'err', text: e instanceof Error ? e.message : 'Không mở được phiên học.' });
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Trả khóa nếu điện thoại này đang giữ; lỗi mạng thì khóa tự hết hạn. */
+  const releaseSessionLock = async () => {
+    if (!cfg) return;
+    try {
+      const remote = await getFile(cfg);
+      if (!remote) return;
+      const file = parseSyncFile(remote.text);
+      const lock = file.session_lock;
+      if (!lock || !isLockActive(lock) || lock.client_id !== getClientId()) return;
+      const next: SyncFile = { ...file, session_lock: null };
+      await putFile(cfg, JSON.stringify(next), remote.sha, 'sync: release phone session');
+      saveSnapshot(next);
+      setCloudInfo({ version: next.version, count: next.cards.length, lock: null });
+    } catch {
+      /* khóa sẽ tự hết hạn sau 2 giờ */
+    }
   };
 
   /** Kiểm tra nhẹ cloud mỗi khi về trang chủ: chỉ đọc version + số thẻ để báo bản mới. */
@@ -123,7 +210,12 @@ export function App() {
       const remote = await getFile(cfg);
       if (remote) {
         const f = parseSyncFile(remote.text);
-        setCloudInfo({ version: f.version, count: f.cards.length });
+        setCloudInfo({
+          version: f.version,
+          count: f.cards.length,
+          lock: f.session_lock ?? null,
+        });
+        setCompletedDays(rememberCompletedDays(f.completed_days));
       } else {
         setCloudInfo(null);
       }
@@ -139,7 +231,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen, cfg]);
 
-  /** Kéo bản mới nhất từ cloud về máy (dùng chung cho Học bài và Cập nhật). */
+  /** Kéo bản mới nhất từ cloud về máy (dùng cho nút Cập nhật và bản offline). */
   const pullLatest = async (): Promise<SyncFile | null> => {
     if (!cfg) {
       setMsg({ kind: 'err', text: 'Chưa cấu hình repo — mở Cấu hình bên dưới.' });
@@ -158,7 +250,12 @@ export function App() {
       const file = parseSyncFile(remote.text);
       saveSnapshot(file);
       setSnapshot(file);
-      setCloudInfo({ version: file.version, count: file.cards.length });
+      setCloudInfo({
+        version: file.version,
+        count: file.cards.length,
+        lock: file.session_lock ?? null,
+      });
+      setCompletedDays(rememberCompletedDays(file.completed_days));
       return file;
     } catch (e) {
       const cached = loadSnapshot();
@@ -170,21 +267,54 @@ export function App() {
     }
   };
 
-  /** Nút Học bài: kéo bản mới nhất rồi vào phiên. */
+  /** Nút Học bài: kiểm tra pending/khóa ngày, xin khóa cloud rồi vào phiên. */
   const pullAndStart = async () => {
+    if (!selectedPlan) return;
     if (!cfg) {
       setMsg({ kind: 'err', text: 'Chưa cấu hình repo — mở Cấu hình bên dưới.' });
       setShowCfg(true);
       return;
     }
-    lockLandscape();
-    const file = await pullLatest();
-    if (!file) return;
-    if (file.cards.length === 0) {
-      setMsg({ kind: 'err', text: 'Bản trên cloud không còn thẻ nào đến hạn. Tuyệt vời!' });
+    if (pending && pending.length > 0) {
+      setMsg({
+        kind: 'err',
+        text: 'Còn kết quả chưa lưu lên cloud. Bấm “Đồng bộ ngay” trước khi bắt đầu ngày mới để tránh ghi đè dữ liệu cũ.',
+      });
       return;
     }
-    startSession(file);
+    if (!selectedPlan.unlocked) {
+      setMsg({ kind: 'err', text: 'Ngày này chưa mở khóa. Hoàn thành ngày trước đó trước nhé.' });
+      return;
+    }
+    if (selectedPlan.count === 0) {
+      setMsg({ kind: 'err', text: 'Ngày này không còn từ nào đến hạn.' });
+      return;
+    }
+
+    lockLandscape();
+    const file = await acquireSession();
+    if (!file) {
+      unlockOrientation();
+      return;
+    }
+
+    // Cloud có thể vừa đổi ngày/khóa; kiểm tra lại trên bản vừa lấy.
+    const freshDays = rememberCompletedDays(file.completed_days);
+    setCompletedDays(freshDays);
+    const plan = buildDayPlans(file.cards, freshDays)[selectedPlan.offset] ?? buildDayPlans(file.cards, freshDays)[0];
+    if (!plan.unlocked) {
+      unlockOrientation();
+      setMsg({ kind: 'err', text: 'Ngày này vừa bị khóa lại vì dữ liệu cloud đã đổi. Hãy thử lại.' });
+      void releaseSessionLock();
+      return;
+    }
+    if (plan.count === 0) {
+      unlockOrientation();
+      setMsg({ kind: 'err', text: 'Ngày này không còn từ nào đến hạn.' });
+      void releaseSessionLock();
+      return;
+    }
+    startSession(file, plan.key);
   };
 
   /** Nút Cập nhật: chỉ refresh danh sách, không vào phiên học. */
@@ -198,16 +328,46 @@ export function App() {
   const startOffline = () => {
     const cached = loadSnapshot();
     if (!cached) return;
+
+    const lock = cached.file.session_lock;
+    if (lock && isLockActive(lock) && lock.client_id !== getClientId()) {
+      setMsg({
+        kind: 'err',
+        text: `${deviceLabel(lock.device)} đang trong phiên ôn tập. Hãy kết thúc phiên đó trước khi bắt đầu.`,
+      });
+      return;
+    }
+    if (
+      !window.confirm(
+        'Không có mạng nên chưa khóa được phiên học trên cloud. Laptop vẫn có thể mở phiên cùng lúc. Vẫn học offline?',
+      )
+    ) {
+      return;
+    }
+
     setSnapshot(cached.file);
-    startSession(cached.file);
+    const plan = buildDayPlans(cached.file.cards, loadCompletedDays())[selectedPlan?.offset ?? 0];
+    if (!plan || !plan.unlocked) {
+      setMsg({ kind: 'err', text: 'Ngày này chưa mở khóa. Hoàn thành ngày trước đó trước nhé.' });
+      return;
+    }
+    startSession(cached.file, plan.key);
   };
 
   /**
    * Đẩy kết quả lên cloud: merge vào bản cloud MỚI NHẤT (lấy sha tươi) rồi PUT.
    * Gặp Conflict thì tải-merge-đẩy lại đúng 1 lần. Xong thì xóa pending.
+   * `releaseLock`: phiên đã kết thúc nên trả khóa của máy này.
+   * `completedDay`: ngày vừa học xong, hợp vào `completed_days`.
    */
-  const pushResults = async (res: SessionResult[]): Promise<boolean> => {
-    if (!cfg) return false;
+  const pushResults = async (
+    res: SessionResult[],
+    opts: { releaseLock?: boolean; completedDay?: string } = {},
+  ): Promise<boolean> => {
+    if (!cfg) {
+      setMsg({ kind: 'err', text: 'Chưa cấu hình repo — mở Cấu hình bên dưới.' });
+      return false;
+    }
     if (res.length === 0) {
       setMsg({ kind: 'err', text: 'Chưa có kết quả nào để lưu.' });
       return false;
@@ -215,11 +375,8 @@ export function App() {
     setBusy(true);
     setMsg(null);
     try {
-      const remote = await getFile(cfg);
-      const base: SyncFile | null = remote ? parseSyncFile(remote.text) : loadSnapshot()?.file ?? null;
-      if (!base) throw new Error('Không có bản nào để lưu lên. Hãy Học bài trước.');
       const resMap = new Map(res.map((r) => [r.id, r]));
-      const merge = (cards: SyncCard[]) =>
+      const mergeCards = (cards: SyncCard[]) =>
         cards.map((c) => {
           const r = resMap.get(c.id);
           return r
@@ -227,45 +384,63 @@ export function App() {
             : { ...c, remembered: null };
         });
 
-      const nowSec = Math.floor(Date.now() / 1000);
-      const v1 = nextVersion(nowSec, base.version);
-      const text1 = JSON.stringify({
-        version: v1,
-        updated_by: UPDATED_BY_PHONE,
-        updated_at: new Date().toISOString(),
-        cards: merge(base.cards),
-      });
+      const buildFile = (base: SyncFile, version: number): SyncFile => {
+        const completed = mergeCompletedDays(
+          base.completed_days,
+          loadCompletedDays(),
+          opts.completedDay ? [opts.completedDay] : null,
+        );
+        const ownLock = base.session_lock?.client_id === getClientId();
+        return {
+          ...base,
+          version,
+          updated_by: UPDATED_BY_PHONE,
+          updated_at: new Date().toISOString(),
+          cards: mergeCards(base.cards),
+          completed_days: completed,
+          session_lock: opts.releaseLock && ownLock ? null : base.session_lock ?? null,
+        };
+      };
+
+      const remote = await getFile(cfg);
+      const base: SyncFile | null = remote ? parseSyncFile(remote.text) : loadSnapshot()?.file ?? null;
+      if (!base) throw new Error('Không có bản nào để lưu lên. Hãy Học bài trước.');
+
+      const file1 = buildFile(base, nextVersion(Math.floor(Date.now() / 1000), base.version));
       try {
-        await putFile(cfg, text1, remote?.sha ?? null, `sync: phone results v${v1}`);
-        finishPush(text1);
+        await putFile(
+          cfg,
+          JSON.stringify(file1),
+          remote?.sha ?? null,
+          `sync: phone results v${file1.version}`,
+        );
+        finishPush(file1);
       } catch (e) {
         if (!(e instanceof ConflictError)) throw e;
         const fresh = await getFile(cfg);
         if (!fresh) throw new Error('File cloud biến mất, hãy thử lại.');
         const freshFile = parseSyncFile(fresh.text);
-        const v2 = nextVersion(Math.floor(Date.now() / 1000), freshFile.version);
-        const text2 = JSON.stringify({
-          version: v2,
-          updated_by: UPDATED_BY_PHONE,
-          updated_at: new Date().toISOString(),
-          cards: merge(freshFile.cards),
-        });
-        await putFile(cfg, text2, fresh.sha, `sync: phone results v${v2} (retry)`);
-        finishPush(text2);
+        const file2 = buildFile(
+          freshFile,
+          nextVersion(Math.floor(Date.now() / 1000), freshFile.version),
+        );
+        await putFile(cfg, JSON.stringify(file2), fresh.sha, `sync: phone results v${file2.version} (retry)`);
+        finishPush(file2);
       }
       return true;
     } catch (e) {
       setMsg({ kind: 'err', text: e instanceof Error ? e.message : 'Lưu thất bại.' });
+      if (opts.releaseLock) void releaseSessionLock();
       return false;
     } finally {
       setBusy(false);
     }
   };
 
-  const finishPush = (text: string) => {
-    const saved = JSON.parse(text) as SyncFile;
+  const finishPush = (saved: SyncFile) => {
     saveSnapshot(saved);
     setSnapshot(saved);
+    setCompletedDays(rememberCompletedDays(saved.completed_days));
     clearPending();
     setPending(null);
     setPushed(true);
@@ -287,6 +462,15 @@ export function App() {
       return;
     }
     const c: GhConfig = { owner: fOwner.trim(), repo: fRepo.trim(), path: fPath.trim() || DEFAULT_PATH, token };
+    const targetChanged =
+      !cfg ||
+      cfg.owner !== c.owner ||
+      cfg.repo !== c.repo ||
+      (cfg.path || DEFAULT_PATH) !== c.path;
+    if (targetChanged) {
+      // Đổi repo/file thì dấu ngày hoàn thành của file cũ không còn nghĩa.
+      setCompletedDays(saveCompletedDays([]));
+    }
     saveConfig(c);
     setCfg(c);
     setFToken('');
@@ -296,6 +480,7 @@ export function App() {
   // Thoát giữa phiên: chưa ôn thẻ nào thì về thẳng, còn không hiện dialog.
   const requestExit = (r: SessionResult[]) => {
     if (r.length === 0) {
+      void releaseSessionLock();
       goHome();
       return;
     }
@@ -316,11 +501,12 @@ export function App() {
             savePending(r);
             setPending(r);
             setPushed(false);
+            setCompletedDays(rememberCompletedDays([activeDayKey]));
             setScreen('done');
             setMsg(null);
-            // Chế độ 2: tự đẩy 1 lần ngay khi xong 1 lượt. Lỗi thì pending
-            // vẫn giữ + nút thủ công bên dưới để lưu lại.
-            pushResults(r);
+            // Tự đẩy 1 lần ngay khi xong 1 lượt, kèm dấu ngày vừa hoàn thành
+            // và trả khóa. Lỗi thì pending vẫn giữ + nút thủ công bên dưới.
+            void pushResults(r, { releaseLock: true, completedDay: activeDayKey });
           }}
           onSavePartial={(r) => pushResults(r)}
         />
@@ -338,7 +524,7 @@ export function App() {
                 onClick={async () => {
                   setExitSaving(true);
                   setExitError(null);
-                  const ok = await pushResults(exitPrompt);
+                  const ok = await pushResults(exitPrompt, { releaseLock: true });
                   setExitSaving(false);
                   if (ok) {
                     setExitPrompt(null);
@@ -357,6 +543,7 @@ export function App() {
                   savePending(exitPrompt);
                   setPending(exitPrompt);
                   setExitPrompt(null);
+                  void releaseSessionLock();
                   goHome();
                 }}
               >
@@ -397,7 +584,11 @@ export function App() {
           {msg && <div className={`msg ${msg.kind}`}>{msg.text}</div>}
           <div className="col">
             {!pushed && (
-              <button className="btn btn-primary" disabled={busy} onClick={() => pushResults(results)}>
+              <button
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => pushResults(results, { releaseLock: true, completedDay: activeDayKey })}
+              >
                 {busy ? 'Đang lưu…' : 'Lưu lại lên cloud'}
               </button>
             )}
@@ -454,6 +645,15 @@ export function App() {
           </div>
         )}
 
+        {cloudInfo?.lock &&
+          isLockActive(cloudInfo.lock) &&
+          cloudInfo.lock.client_id !== getClientId() && (
+            <div className="msg col">
+              <b>{deviceLabel(cloudInfo.lock.device)} đang trong phiên ôn tập.</b> Hãy kết thúc phiên
+              đó trước khi bắt đầu.
+            </div>
+          )}
+
         {pending && pending.length > 0 && (
           <div className="msg err col">
             Còn <b>{pending.length} kết quả chưa lưu</b> lên cloud.
@@ -461,7 +661,7 @@ export function App() {
               className="btn btn-primary"
               style={{ minHeight: 48, marginTop: 8 }}
               disabled={busy || !cfg}
-              onClick={() => pushResults(pending)}
+              onClick={() => pushResults(pending, { releaseLock: true })}
             >
               {busy ? 'Đang lưu…' : 'Đồng bộ ngay'}
             </button>
@@ -472,23 +672,36 @@ export function App() {
 
         <div className="col">
           {snapshot && snapshot.cards.length > 0 && (
-            <div className="scope" role="group" aria-label="Phạm vi ôn">
-              <button
-                className={scope === 'today' ? 'on' : ''}
-                onClick={() => setScope('today')}
-              >
-                Hôm nay ({todayCount})
-              </button>
-              <button
-                className={scope === 'all' ? 'on' : ''}
-                onClick={() => setScope('all')}
-              >
-                3 ngày ({snapshot.cards.length})
-              </button>
+            <div className="scope" role="group" aria-label="Chọn ngày ôn">
+              {dayPlans.map((plan) => (
+                <button
+                  key={plan.key}
+                  className={
+                    (activeDayIndex === plan.offset ? 'on' : '') + (plan.unlocked ? '' : ' locked')
+                  }
+                  disabled={!plan.unlocked}
+                  onClick={() => setDayIndex(plan.offset)}
+                  title={
+                    plan.unlocked
+                      ? `${plan.label}: ${plan.count} thẻ`
+                      : 'Hoàn thành ngày trước để mở khóa'
+                  }
+                >
+                  {!plan.unlocked && <Icon name="lock" size={14} />}
+                  {plan.label} ({plan.count})
+                </button>
+              ))}
             </div>
           )}
+          {selectedLocked && (
+            <p className="tiny">Hoàn thành ngày trước đó để mở khóa ngày này.</p>
+          )}
           <div className="row2">
-            <button className="btn btn-primary grow" disabled={busy} onClick={pullAndStart}>
+            <button
+              className="btn btn-primary grow"
+              disabled={busy || !selectedPlan?.unlocked || selectedPlan.count === 0}
+              onClick={pullAndStart}
+            >
               {busy ? 'Đang tải…' : 'Học bài'}
             </button>
             <button

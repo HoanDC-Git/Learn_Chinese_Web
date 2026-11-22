@@ -503,10 +503,10 @@ input {
   line-height: 1.5;
 }
 
-/* ---------- Phạm vi ôn: Hôm nay / 3 ngày ---------- */
+/* ---------- Chọn ngày ôn: Hôm nay / Ngày mai / Ngày kia ---------- */
 .scope {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   background: var(--bg-soft);
   border: 1px solid var(--line);
@@ -515,6 +515,10 @@ input {
 }
 
 .scope button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   border: none;
   background: transparent;
   color: var(--muted);
@@ -522,12 +526,25 @@ input {
   font-weight: 600;
   border-radius: 8px;
   min-height: 36px;
+  padding: 0 6px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .scope button.on {
   background: var(--bg-softer);
   color: var(--text);
+}
+
+.scope button.locked,
+.scope button:disabled {
+  color: var(--muted);
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.scope button .ic {
+  flex: 0 0 auto;
 }
 
 /* ---------- Ép landscape khi viewport dọc trên thiết bị cảm ứng ----------
