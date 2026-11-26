@@ -59,6 +59,8 @@ true/false` cho từng thẻ đã ôn; laptop tái tính SRS từ level trong DB
 - Khóa/ngày hoàn thành chỉ sửa đúng các trường của chúng, **không tăng
   `version`**, để không kích hoạt áp lại kết quả cũ.
 - Khi lưu, web merge kết quả vào bản cloud **mới nhất** (lấy sha tươi) rồi mới
-  PUT — không ghi đè mù.
+  PUT — không ghi đè mù. Các cờ `remembered` của phiên trước còn trên cloud
+  phải được giữ nguyên khi push phiên mới; chỉ laptop xóa cờ sau khi đã kéo về.
+  Nếu xóa sớm, laptop sẽ bỏ qua các thẻ đó và mất tiến trình học trên điện thoại.
 # Learn_Chinese_Web
 # Learn_Chinese_Web

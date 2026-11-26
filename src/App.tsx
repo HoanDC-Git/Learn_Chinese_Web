@@ -379,9 +379,13 @@ export function App() {
       const mergeCards = (cards: SyncCard[]) =>
         cards.map((c) => {
           const r = resMap.get(c.id);
-          return r
-            ? { ...c, level: r.new_level, next_review: r.next_review, remembered: r.remembered }
-            : { ...c, remembered: null };
+          if (r) {
+            return { ...c, level: r.new_level, next_review: r.next_review, remembered: r.remembered };
+          }
+          // Giữ cờ `remembered` của các kết quả trước đó còn trên cloud.
+          // Nếu xóa về null, laptop sẽ bỏ qua các thẻ đã ôn ở phiên trước
+          // khi điện thoại push phiên thứ hai trong cùng ngày.
+          return c;
         });
 
       const buildFile = (base: SyncFile, version: number): SyncFile => {
